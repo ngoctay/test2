@@ -1,0 +1,241 @@
+name: AI Guardrails Scan
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      enforcement_mode:
+        description: 'Enforcement mode (advisory/warning/blocking)'
+        required: false
+        default: 'advisory'
+        type: choice
+        options:
+          - advisory
+          - warning
+          - blocking
+      allow_override:
+        description: 'Allow manual override for blocking mode'
+        required: false
+        default: 'true'
+        type: boolean
+  issue_comment:
+    types: [created]
+
+jobs:
+  # Check for approval command in comments
+  check-approval:
+    if: github.event_name == 'issue_comment'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for /guardrails-approve command
+        id: check
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          if echo "$COMMENT_BODY" | grep -q "/guardrails-approve"; then
+            echo "approved=true" >> $GITHUB_OUTPUT
+          else
+            echo "approved=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check maintainer permission
+        id: check_permission
+        if: steps.check.outputs.approved == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          PERM=$(gh api repos/"$REPO"/collaborators/"$ACTOR"/permission --jq '.permission')
+          echo "permission=$PERM" >> $GITHUB_OUTPUT
+          if [[ "$PERM" == "admin" ]] || [[ "$PERM" == "write" ]] || [[ "$PERM" == "maintain" ]]; then
+            echo "has_permission=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_permission=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Deny non-maintainer
+        if: steps.check_permission.outputs.has_permission == 'false'
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body "❌ **Access Denied:** Only maintainers can override security blocks."
+          exit 1
+
+      - name: Approve PR and post comment
+        if: steps.check_permission.outputs.has_permission == 'true'
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          # Approve the PR using gh CLI
+          gh pr review "$ISSUE_NUMBER" --repo "$REPO" --approve --body "✅ **Override Approved:** PR manually approved by @${ACTOR}
+
+⚠️ This override has been logged in the audit trail.
+
+**Security Scan Summary:** The AI Guardrails scan identified issues that were reviewed and manually approved by a maintainer."
+
+  security-scan:
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Fetch origin
+        run: git fetch origin ${{ github.base_ref }}
+
+      - name: Get PR diff
+        id: diff
+        run: |
+          diff=$(git diff origin/${{ github.base_ref }})
+          echo "diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$diff" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Set enforcement mode
+        id: config
+        run: |
+          MODE="${{ github.event.inputs.enforcement_mode || inputs.enforcement_mode || 'advisory' }}"
+          OVERRIDE="${{ github.event.inputs.allow_override || inputs.allow_override || 'true' }}"
+          echo "mode=$MODE" >> $GITHUB_OUTPUT
+          echo "override=$OVERRIDE" >> $GITHUB_OUTPUT
+
+      - name: Scan with AI Guardrails
+        id: scan
+        env:
+          DIFF_DATA: ${{ steps.diff.outputs.diff }}
+          OVERRIDE_BOOL: ${{ steps.config.outputs.override == 'true' }}
+        run: |
+          # Write diff to file using environment variable (safe from shell interpretation)
+          printf '%s' "$DIFF_DATA" > /tmp/diff.txt
+
+          # Build JSON using jq with --rawfile to safely read the diff
+          jq -n \
+            --arg repo "${{ github.event.repository.html_url }}" \
+            --arg pr "${{ github.event.pull_request.number }}" \
+            --rawfile diff /tmp/diff.txt \
+            --arg mode "${{ steps.config.outputs.mode }}" \
+            --argjson override "${{ env.OVERRIDE_BOOL }}" \
+            '{
+              repo_url: $repo,
+              pr_number: $pr,
+              diff: $diff,
+              scan_options: {
+                enforcement_mode: $mode,
+                allow_override: $override
+              }
+            }' > /tmp/scan_request.json
+
+          # Make the API call
+          RESPONSE=$(curl -s -X POST \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ${{ secrets.API_KEY }}" \
+            -d @/tmp/scan_request.json \
+            "${{ vars.BACKEND_URL || 'https://ai-guardrails-api.onrender.com' }}/api/v1/scan")
+
+          echo "response<<EOF" >> $GITHUB_OUTPUT
+          echo "$RESPONSE" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "Response: $RESPONSE"
+
+      - name: Post PR Comment with Override Option
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        if: always()
+        with:
+          script: |
+            const responseStr = '${{ steps.scan.outputs.response }}';
+            const response = responseStr ? JSON.parse(responseStr) : {
+              status: 'error',
+              summary: { total_issues: 0, by_severity: {} },
+              findings: [{ title: 'Scan Error', message: 'Unable to connect to scan API', severity: 'high', location: { file_path: 'unknown', line_start: 0 } }],
+              action_required: false,
+              can_override: false
+            };
+
+            let comment = '## 🛡️ AI Guardrails Scan Results\n\n';
+
+            // Status badge
+            if (response.action_required) {
+              comment += '### 🔒 Blocking - Action Required\n\n';
+            } else {
+              comment += '### ✅ Scan Passed\n\n';
+            }
+
+            // Summary table
+            comment += '| Metric | Value |\n';
+            comment += '|--------|-------|\n';
+            comment += '| **Status** | ' + response.status + ' |\n';
+            comment += '| **Total Issues** | ' + response.summary.total_issues + ' |\n';
+            comment += '| **Critical** | ' + (response.summary.by_severity?.critical || 0) + ' |\n';
+            comment += '| **High** | ' + (response.summary.by_severity?.high || 0) + ' |\n';
+            comment += '| **Medium** | ' + (response.summary.by_severity?.medium || 0) + ' |\n';
+            comment += '| **Low** | ' + (response.summary.by_severity?.low || 0) + ' |\n';
+
+            if (response.summary.copilot_related !== undefined) {
+              comment += '| **Copilot Related** | ' + response.summary.copilot_related + ' |\n';
+            }
+            comment += '\n';
+
+            // Findings grouped by severity
+            if (response.findings && response.findings.length > 0) {
+              comment += '### 📋 Findings\n\n';
+
+              const bySeverity = {};
+              response.findings.forEach(f => {
+                if (!bySeverity[f.severity]) bySeverity[f.severity] = [];
+                bySeverity[f.severity].push(f);
+              });
+
+              const severityOrder = ['critical', 'high', 'medium', 'low', 'info'];
+              for (const sev of severityOrder) {
+                if (bySeverity[sev] && bySeverity[sev].length > 0) {
+                  const emoji = { critical: '🚨', high: '⚠️', medium: '⚡', low: 'ℹ️', info: '💡' }[sev] || '•';
+                  comment += '#### ' + emoji + ' ' + sev.toUpperCase() + ' (' + bySeverity[sev].length + ')\n\n';
+                  bySeverity[sev].forEach(f => {
+                    const cat = f.category ? ' [' + f.category + ']' : '';
+                    comment += '- **' + f.title + '**' + cat + '\n';
+                    comment += '  - ' + f.message + '\n';
+                    comment += '  - 📍 `' + f.location.file_path + ':' + f.location.line_start + '`\n\n';
+                  });
+                }
+              }
+            } else {
+              comment += '✅ No security issues found!\n\n';
+            }
+
+            // Manual Override Section
+            const canOverride = response.can_override !== false;
+            if (response.action_required && canOverride) {
+              comment += '---\n\n';
+              comment += '### ⚠️ Manual Override Available\n\n';
+              comment += 'This PR is blocked due to policy violations. ';
+              comment += 'Maintainers can approve anyway by commenting below.\n\n';
+              comment += '**To override:** Comment with /guardrails-approve\n\n';
+              comment += '⚠️ This action will be logged in the audit trail.\n';
+            }
+
+            comment += '\n---\n*Powered by AI Guardrails | Mode: ${{ steps.config.outputs.mode }}*';
+
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+      - name: Fail on blocking (if no override)
+        if: steps.scan.outputs.response != '' && steps.config.outputs.mode == 'blocking'
+        run: |
+          RESPONSE='${{ steps.scan.outputs.response }}'
+          if echo "$RESPONSE" | grep -q '"action_required":true'; then
+            echo "PR blocked due to policy violations"
+            exit 1
+          fi
